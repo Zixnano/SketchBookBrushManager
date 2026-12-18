@@ -31,6 +31,7 @@ import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
 
 private const val DB_NAME = "brushes.sqlite3"
@@ -92,6 +93,16 @@ fun ManagerScreen(folderUri: String?, safeUri: String?, onChooseSafe: () -> Unit
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf("Connect SketchBook's .DATABASE folder. Close SketchBook before every operation.") }
     var busy by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<Pair<String, () -> Any>?>(null) }
+    pending?.let { (message, action) ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("Are you sure?") },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { pending = null; action() }) { Text("Yes, continue") } },
+            dismissButton = { TextButton(onClick = { pending = null }) { Text("Cancel") } }
+        )
+    }
     var backups by remember { mutableStateOf(listOf<BackupEntry>()) }
     fun refresh() {
         backupDir.mkdirs()
@@ -152,9 +163,17 @@ fun ManagerScreen(folderUri: String?, safeUri: String?, onChooseSafe: () -> Unit
             Text("1. Force-stop SketchBook and make sure it is not open.")
             Text("2. Keep a separate copy of the whole .DATABASE folder on another device or SD card.")
             Text("3. Do not interrupt a backup or restore.")
-            Text("This build provides recovery points only. Brush installation is deliberately disabled until its database behavior is validated on-device.")
+            Text("Brush import is experimental: the only installable brush is the built-in Z1 test brush. A verified restore point is made automatically first, and any failure rolls back.")
         } }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = valid && !busy, onClick = { pending = "SketchBook must be force-stopped. A verified restore point is made first, then the Z1 test brush is added to your brush library." to {
+                busy = true
+                scope.launch {
+                    status = runCatching { withContext(Dispatchers.IO + NonCancellable) { BackupEngine.installZ1(context, folder!!, backupDir) } }
+                        .fold({ it }, { if (it is CancellationException) throw it; "Z1 install failed safely: ${it.message}" })
+                    busy = false; refresh()
+                }
+            } }) { Text("Add Z1 test brush") }
             Button(enabled = valid && !busy, onClick = {
                 busy = true
                 scope.launch {
@@ -187,14 +206,14 @@ fun ManagerScreen(folderUri: String?, safeUri: String?, onChooseSafe: () -> Unit
                             busy = false; refresh()
                         }
                     }) { Text("Copy to safe folder") }
-                    Button(enabled = valid && !busy, onClick = {
+                    Button(enabled = valid && !busy, onClick = { pending = "This replaces your current SketchBook brush library with ${entry.label}. SketchBook must be force-stopped. A recovery point of your current library is made first." to {
                         busy = true
                         scope.launch {
                             status = runCatching { withContext(Dispatchers.IO + NonCancellable) { BackupEngine.restore(context, folder!!, entry.file, backupDir) } }
                                 .fold({ "Restore written and read-back verified. Reopen SketchBook and inspect the brush library." }, { if (it is CancellationException) throw it; "Restore failed or rolled back: ${it.message}" })
                             busy = false; refresh()
                         }
-                    }) { Text("Restore this point") }
+                    } }) { Text("Restore this point") }
                 } }
             }
     }
@@ -226,7 +245,7 @@ object BackupEngine {
             }
 
             val localDb = File(work, DB_NAME)
-            val sql = SQLiteDatabase.openDatabase(localDb.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+            val sql = SQLiteDatabase.openDatabase(localDb.absolutePath, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
             try {
                 validateSketchBookSchema(sql)
                 sql.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { c ->
@@ -287,6 +306,71 @@ object BackupEngine {
         } finally { stage.delete(); readback.delete() }
     }
 
+    /**
+     * Experimental importer, first target: a brush named Z1. Clones the Pencils_Hard rows (active and factory-default
+     * tables) under a new UUID, adds a distinctive thumbnail and one Basic-set mapping, then installs the patched
+     * database through the normal verified restore path (emergency restore point, read-back check, automatic rollback).
+     */
+    fun installZ1(context: Context, folder: DocumentFile, backupDir: File): String {
+        val untouched = create(context, folder, backupDir) // verified recovery point of the library before any change
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+        val patched = File(context.cacheDir, "z1-patch-$stamp.sqlite3")
+        val archive = File(backupDir, "SketchBook-Z1-patched-$stamp.zip")
+        try {
+            extractDatabase(untouched, patched)
+            val thumb = context.resources.openRawResource(R.raw.z1_thumb).use { it.readBytes() }
+            val thumb2 = context.resources.openRawResource(R.raw.z1_thumb2x).use { it.readBytes() }
+            val uuid = java.util.UUID.randomUUID().toString().replace("-", "").uppercase(Locale.US)
+            val db = SQLiteDatabase.openDatabase(patched.absolutePath, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
+            try {
+                db.beginTransaction()
+                try {
+                    check(DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM Brush WHERE internalName='Z1'", null) == 0L) { "Z1 is already installed" }
+                    val brushBefore = DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM Brush", null)
+                    val factoryBefore = DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM BrushFactoryDefaults", null)
+                    val mapBefore = DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM Brush_BrushSet_Map", null)
+                    cloneBrushRow(db, "Brush", uuid, thumb, thumb2)
+                    cloneBrushRow(db, "BrushFactoryDefaults", uuid, thumb, thumb2)
+                    val setUuid = DatabaseUtils.stringForQuery(db, "SELECT uuid FROM BrushSet WHERE name='Basic'", null)
+                    val nextIndex = DatabaseUtils.longForQuery(db, "SELECT COALESCE(MAX(setIndex),0)+1 FROM Brush_BrushSet_Map WHERE setUUID=?", arrayOf(setUuid))
+                    db.execSQL("INSERT INTO Brush_BrushSet_Map (brushUUID, setUUID, setIndex) VALUES (?,?,?)", arrayOf<Any>(uuid, setUuid, nextIndex))
+                    check(DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM Brush", null) == brushBefore + 1) { "Brush row count wrong after insert" }
+                    check(DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM BrushFactoryDefaults", null) == factoryBefore + 1) { "Factory row count wrong after insert" }
+                    check(DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM Brush_BrushSet_Map", null) == mapBefore + 1) { "Mapping count wrong after insert" }
+                    check(DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM Brush WHERE uuid=?", arrayOf(uuid)) == 1L) { "Z1 uuid not unique" }
+                    db.setTransactionSuccessful()
+                } finally { db.endTransaction() }
+            } finally { db.close() }
+            validateLocalDatabase(patched)
+            packArchive(patched, archive, stamp)
+            verifyArchive(context, archive)
+            restore(context, folder, archive, backupDir)
+            return "Z1 added and read-back verified. Reopen SketchBook and look at the end of the Basic brush set for a purple Z1 brush. Undo anytime by restoring \"${untouched.nameWithoutExtension}\"."
+        } finally { patched.delete() }
+    }
+
+    private fun cloneBrushRow(db: SQLiteDatabase, table: String, uuid: String, thumb: ByteArray, thumb2: ByteArray) {
+        val cols = mutableListOf<String>()
+        db.rawQuery("PRAGMA table_info($table)", null).use { c -> while (c.moveToNext()) cols.add(c.getString(1)) }
+        val skip = setOf("id", "uuid", "internalName", "thumbnail", "thumbnail2x")
+        val list = cols.filter { it !in skip }.joinToString(",") { "`$it`" }
+        check(DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM $table WHERE internalName='Pencils_Hard'", null) == 1L) { "Template brush not found in $table" }
+        db.execSQL(
+            "INSERT INTO $table (uuid, internalName, thumbnail, thumbnail2x, $list) SELECT ?, 'Z1', ?, ?, $list FROM $table WHERE internalName='Pencils_Hard'",
+            arrayOf<Any>(uuid, thumb, thumb2)
+        )
+    }
+
+    private fun packArchive(localDb: File, out: File, stamp: String) {
+        val hash = sha256(localDb)
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(out))).use { zip ->
+            zip.putNextEntry(ZipEntry(DB_NAME)); localDb.inputStream().buffered().use { it.copyTo(zip) }; zip.closeEntry()
+            val metadata = "format=SBM-RESTORE-1\ncreated=$stamp\ndatabase=$DB_NAME\nsha256=$hash\n" +
+                "Brush=${tableCount(localDb, "Brush")}\nBrushFactoryDefaults=${tableCount(localDb, "BrushFactoryDefaults")}\n"
+            zip.putNextEntry(ZipEntry("manifest.txt")); zip.write(metadata.toByteArray(Charsets.UTF_8)); zip.closeEntry()
+        }
+    }
+
     /** Copies a restore point (and optionally the exact raw brush files) to the user's safe folder and verifies by re-reading. */
     fun copyToSafe(context: Context, safeTree: DocumentFile, source: DocumentFile, zip: File, includeRaw: Boolean): String {
         check(safeTree.isDirectory && safeTree.canWrite()) { "Safe folder is not writable" }
@@ -345,7 +429,7 @@ object BackupEngine {
         }
     }
     private fun validateLocalDatabase(file: File) {
-        val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+        val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
         try {
             validateSketchBookSchema(db)
             db.rawQuery("PRAGMA integrity_check", null).use { c -> check(c.moveToFirst() && c.getString(0) == "ok") { "SQLite integrity check failed" } }
@@ -359,7 +443,7 @@ object BackupEngine {
         check(db.rawQuery("SELECT COUNT(*) FROM Brush", null).use { it.moveToFirst() && it.getInt(0) > 0 }) { "Brush table is empty" }
     }
     private fun tableCount(file: File, table: String): Int {
-        val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+        val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
         return try { db.rawQuery("SELECT COUNT(*) FROM `$table`", null).use { it.moveToFirst(); it.getInt(0) } } finally { db.close() }
     }
     private fun fingerprintSet(context: Context, folder: DocumentFile): Map<String, String> {

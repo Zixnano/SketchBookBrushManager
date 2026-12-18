@@ -6,12 +6,16 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CancellationException
@@ -61,7 +65,9 @@ class MainActivity : ComponentActivity() {
         folderUriState = prefs.getString("folder", null)
         safeUriState = prefs.getString("safe", null)
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme())
+                darkColorScheme(primary = Color(0xFFCDB7FF), secondary = Color(0xFFFFC857))
+            else lightColorScheme(primary = Color(0xFF5B3E96), secondary = Color(0xFFB07A00))) {
                 Surface(Modifier.fillMaxSize()) {
                     ManagerScreen(
                         folderUri = folderUriState,
@@ -119,9 +125,16 @@ fun ManagerScreen(folderUri: String?, safeUri: String?, onChooseSafe: () -> Unit
         folder = result.first; folderName = result.second; valid = result.third
     }
 
-    Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("SketchBook Brush Manager", style = MaterialTheme.typography.headlineSmall)
-        Text("Recovery-first companion for SketchBook 3.7.5")
+    // One scrolling list for the whole screen so nothing is cut off on small or landscape screens.
+    LazyColumn(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      item { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Image(painterResource(R.drawable.ic_brush), contentDescription = "Brush Manager icon", modifier = Modifier.size(48.dp))
+            Column {
+                Text("SketchBook Brush Manager", style = MaterialTheme.typography.headlineSmall)
+                Text("Recovery-first companion for SketchBook 3.7.5")
+            }
+        }
         Card { Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(if (valid) "Database folder connected" else "Database folder not connected", style = MaterialTheme.typography.titleMedium)
             Text(folderName ?: "Select Autodesk/SketchBook3/.DATABASE")
@@ -161,7 +174,7 @@ fun ManagerScreen(folderUri: String?, safeUri: String?, onChooseSafe: () -> Unit
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         Text(status, style = MaterialTheme.typography.bodyMedium)
         Text("Restore point history (${backups.size})", style = MaterialTheme.typography.titleMedium)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      } }
             items(backups, key = { it.file.name }) { entry ->
                 Card { Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(entry.label, style = MaterialTheme.typography.titleSmall)
@@ -184,7 +197,6 @@ fun ManagerScreen(folderUri: String?, safeUri: String?, onChooseSafe: () -> Unit
                     }) { Text("Restore this point") }
                 } }
             }
-        }
     }
 }
 
